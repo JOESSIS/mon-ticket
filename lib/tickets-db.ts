@@ -1,15 +1,4 @@
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  orderBy,
-  query,
-  setDoc,
-  updateDoc,
-  where,
-} from 'firebase/firestore'
-import { db, isFirebaseConfigured } from './firebase'
+import { isSupabaseConfigured, supabaseRest } from './supabase'
 import {
   generateTicketReference,
   normalizePhone,
@@ -19,15 +8,58 @@ import {
   type TicketStatus,
 } from './tickets'
 
-const COLLECTION_NAME = 'tickets'
+interface TicketRow {
+  id: string
+  reference: string
+  name: string
+  phone: string
+  normalized_phone: string
+  standard_qty: number
+  vip_qty: number
+  total_amount: number
+  payment_provider: PaymentProvider
+  transaction_ref: string
+  status: TicketStatus
+  checked_in: boolean
+  checked_in_at: string | null
+  charged_amount: string | null
+  net_amount: string | null
+  created_at: string
+}
 
 export const PASS_PRICES: Record<PassType, number> = {
   standard: 3000,
   vip: 5000,
 }
 
+function rowToTicket(row: TicketRow): TicketRecord {
+  return {
+    id: row.id,
+    reference: row.reference,
+    name: row.name,
+    phone: row.phone,
+    normalizedPhone: row.normalized_phone,
+    quantities: {
+      standard: row.standard_qty,
+      vip: row.vip_qty,
+    },
+    totalAmount: row.total_amount,
+    paymentProvider: row.payment_provider,
+    transactionRef: row.transaction_ref,
+    status: row.status,
+    checkedIn: row.checked_in,
+    checkedInAt: row.checked_in_at,
+    chargedAmount: row.charged_amount ?? undefined,
+    netAmount: row.net_amount ?? undefined,
+    createdAt: row.created_at,
+  }
+}
+
 export function computeServerTotal(quantities: Record<PassType, number>): number {
-  const std = Math.max(0, Math.min(20, Math.floor(Number(quantities.standard) || 0)))
+  const std = Math.max(
+    0,
+    Math.min(20, Math.floor(Number(quantities.standard) || 0))
+  )
   const vip = Math.max(0, Math.min(20, Math.floor(Number(quantities.vip) || 0)))
   return std * PASS_PRICES.standard + vip * PASS_PRICES.vip
 }
@@ -36,7 +68,10 @@ export function sanitizeQuantities(
   quantities: Partial<Record<PassType, number>>
 ): Record<PassType, number> {
   return {
-    standard: Math.max(0, Math.min(20, Math.floor(Number(quantities.standard) || 0))),
+    standard: Math.max(
+      0,
+      Math.min(20, Math.floor(Number(quantities.standard) || 0))
+    ),
     vip: Math.max(0, Math.min(20, Math.floor(Number(quantities.vip) || 0))),
   }
 }
@@ -54,40 +89,61 @@ export async function createServerTicket(input: {
     throw new Error('Au moins un pass doit être sélectionné.')
   }
 
+  if (!isSupabaseConfigured) {
+    throw new Error('Supabase non configuré sur le serveur.')
+  }
+
   const reference = generateTicketReference()
-  const now = new Date().toISOString()
-  const ticket: TicketRecord = {
+  const payload = {
     id: reference,
     reference,
     name: input.name.trim().slice(0, 120),
     phone: input.phone.trim().slice(0, 25),
-    normalizedPhone: normalizePhone(input.phone).slice(0, 15),
-    quantities: cleanQty,
-    totalAmount,
-    paymentProvider: input.paymentProvider,
-    transactionRef: input.transactionRef.trim().slice(0, 128),
+    normalized_phone: normalizePhone(input.phone).slice(0, 15),
+    standard_qty: cleanQty.standard,
+    vip_qty: cleanQty.vip,
+    total_amount: totalAmount,
+    payment_provider: input.paymentProvider,
+    transaction_ref: input.transactionRef.trim().slice(0, 128),
     status: 'pending_payment',
-    checkedIn: false,
-    checkedInAt: null,
-    createdAt: now,
+    checked_in: false,
+    checked_in_at: null,
   }
 
-  if (!isFirebaseConfigured || !db) {
-    throw new Error('Firebase Firestore non configuré sur le serveur.')
+  const rows = await supabaseRest<TicketRow[]>('tickets', {
+    method: 'POST',
+    prefer: 'return=representation',
+    body: payload,
+  })
+
+  if (!rows || rows.length === 0) {
+    throw new Error('Impossible de créer le billet dans Supabase.')
   }
 
-  await setDoc(doc(db, COLLECTION_NAME, reference), ticket)
-  return ticket
+  return rowToTicket(rows[0])
 }
 
 export async function getServerTicket(
   reference: string
 ): Promise<TicketRecord | null> {
-  if (!isFirebaseConfigured || !db) return null
+  if (!isSupabaseConfigured) return null
   const cleanRef = reference.replace(/^#/, '').toUpperCase()
-  const snap = await getDoc(doc(db, COLLECTION_NAME, cleanRef))
-  if (!snap.exists()) return null
-  return snap.data() as TicketRecord
+  const rows = await supabaseRest<TicketRow[]>(
+    `tickets?reference=eq.${encodeURIComponent(cleanRef)}&limit=1`
+  )
+  return rows && rows.length > 0 ? rowToTicket(rows[0]) : null
+}
+
+export async function findTicketsByTransactionRef(
+  transactionRef: string
+): Promise<TicketRecord[]> {
+  if (!isSupabaseConfigured) return []
+  const cleanTx = transactionRef.trim()
+  if (!cleanTx) return []
+  const rows = await supabaseRest<TicketRow[]>(
+    `tickets?transaction_ref=eq.${encodeURIComponent(cleanTx)}&order=created_at.desc`
+  )
+  return (rows || []).map(rowToTicket)
 }
 
 export async function updateServerTicket(
@@ -101,91 +157,91 @@ export async function updateServerTicket(
     netAmount?: string
   }
 ): Promise<TicketRecord | null> {
-  if (!isFirebaseConfigured || !db) {
-    throw new Error('Firebase Firestore non configuré sur le serveur.')
+  if (!isSupabaseConfigured) {
+    throw new Error('Supabase non configuré sur le serveur.')
   }
 
   const cleanRef = reference.replace(/^#/, '').toUpperCase()
-  const docRef = doc(db, COLLECTION_NAME, cleanRef)
-  const existingSnap = await getDoc(docRef)
-  if (!existingSnap.exists()) return null
+  const existing = await getServerTicket(cleanRef)
+  if (!existing) return null
 
-  const existing = existingSnap.data() as TicketRecord
-  const safePatch: {
-    status?: TicketStatus
-    transactionRef?: string
-    checkedIn?: boolean
-    checkedInAt?: string | null
-    chargedAmount?: string
-    netAmount?: string
-  } = {}
+  const safePatch: Record<string, unknown> = {}
 
-  if (patch.transactionRef) {
-    safePatch.transactionRef = patch.transactionRef.trim().slice(0, 128)
+  if (patch.transactionRef && existing.status !== 'confirmed') {
+    safePatch.transaction_ref = patch.transactionRef.trim().slice(0, 128)
   }
 
   // Idempotence : un billet confirmé ne peut jamais être rétrogradé
   if (patch.status) {
-    if (existing.status === 'confirmed') {
-      safePatch.status = 'confirmed'
-    } else {
-      safePatch.status = patch.status
-    }
+    safePatch.status =
+      existing.status === 'confirmed' ? 'confirmed' : patch.status
   }
 
   // Un check-in déjà validé ne peut jamais être réinitialisé
   if (patch.checkedIn === true) {
     safePatch.status = 'confirmed'
-    safePatch.checkedIn = true
-    safePatch.checkedInAt =
+    safePatch.checked_in = true
+    safePatch.checked_in_at =
       existing.checkedInAt || patch.checkedInAt || new Date().toISOString()
   }
 
   if (patch.chargedAmount !== undefined) {
-    safePatch.chargedAmount = String(patch.chargedAmount)
+    safePatch.charged_amount = String(patch.chargedAmount)
   }
   if (patch.netAmount !== undefined) {
-    safePatch.netAmount = String(patch.netAmount)
+    safePatch.net_amount = String(patch.netAmount)
   }
 
-  await updateDoc(docRef, safePatch)
-  return { ...existing, ...safePatch }
+  if (Object.keys(safePatch).length === 0) {
+    return existing
+  }
+
+  const rows = await supabaseRest<TicketRow[]>(
+    `tickets?reference=eq.${encodeURIComponent(cleanRef)}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=representation',
+      body: safePatch,
+    }
+  )
+
+  return rows && rows.length > 0 ? rowToTicket(rows[0]) : existing
 }
 
 export async function lookupTicketsServer(
   searchQuery: string
 ): Promise<TicketRecord[]> {
-  if (!isFirebaseConfigured || !db) return []
+  if (!isSupabaseConfigured) return []
 
   const q = searchQuery.trim()
   if (q.length < 4) return []
 
   const cleanRef = q.replace(/^#/, '').toUpperCase()
   const cleanPhone = normalizePhone(q)
-
-  const colRef = collection(db, COLLECTION_NAME)
   const resultsMap = new Map<string, TicketRecord>()
 
   // 1. Recherche exacte par référence (#SH26-XXXX)
   if (/^SH26-[A-Z0-9]{4,8}$/.test(cleanRef)) {
-    const snap = await getDoc(doc(db, COLLECTION_NAME, cleanRef))
-    if (snap.exists()) {
-      resultsMap.set(snap.id, snap.data() as TicketRecord)
+    const t = await getServerTicket(cleanRef)
+    if (t) resultsMap.set(t.reference, t)
+  }
+
+  // 2. Recherche exacte par téléphone normalisé (>= 8 chiffres)
+  if (cleanPhone.length >= 8) {
+    const rows = await supabaseRest<TicketRow[]>(
+      `tickets?normalized_phone=eq.${encodeURIComponent(cleanPhone)}&order=created_at.desc`
+    )
+    for (const row of rows || []) {
+      resultsMap.set(row.reference, rowToTicket(row))
     }
   }
 
-  // 2. Recherche exacte par numéro de téléphone normalisé (>= 8 chiffres)
-  if (cleanPhone.length >= 8) {
-    const phoneQuery = query(colRef, where('normalizedPhone', '==', cleanPhone))
-    const phoneSnap = await getDocs(phoneQuery)
-    phoneSnap.forEach((d) => resultsMap.set(d.id, d.data() as TicketRecord))
-  }
-
-  // 3. Recherche exacte par référence de transaction SasPay
+  // 3. Recherche par référence de transaction SasPay
   if (resultsMap.size === 0 && q.length >= 6) {
-    const txQuery = query(colRef, where('transactionRef', '==', q))
-    const txSnap = await getDocs(txQuery)
-    txSnap.forEach((d) => resultsMap.set(d.id, d.data() as TicketRecord))
+    const byTx = await findTicketsByTransactionRef(q)
+    for (const t of byTx) {
+      resultsMap.set(t.reference, t)
+    }
   }
 
   return Array.from(resultsMap.values()).sort(
@@ -194,11 +250,15 @@ export async function lookupTicketsServer(
 }
 
 export async function listAllTicketsServer(): Promise<TicketRecord[]> {
-  if (!isFirebaseConfigured || !db) return []
-  const colRef = collection(db, COLLECTION_NAME)
-  const q = query(colRef, orderBy('createdAt', 'desc'))
-  const snap = await getDocs(q)
-  const items: TicketRecord[] = []
-  snap.forEach((d) => items.push(d.data() as TicketRecord))
-  return items
+  if (!isSupabaseConfigured) return []
+  const rows = await supabaseRest<TicketRow[]>(
+    'tickets?select=*&order=created_at.desc'
+  )
+  return (rows || []).map(rowToTicket)
+}
+
+export async function pingSupabaseDatabase(): Promise<boolean> {
+  if (!isSupabaseConfigured) return false
+  await supabaseRest<Array<{ id: string }>>('tickets?select=id&limit=1')
+  return true
 }

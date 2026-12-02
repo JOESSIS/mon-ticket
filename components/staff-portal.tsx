@@ -428,7 +428,7 @@ export default function StaffPortal({
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span className="status-badge is-confirmed">
-              <ShieldCheck size={11} /> Firestore Sécurisé
+              <ShieldCheck size={11} /> Supabase Sécurisé
             </span>
             <button
               type="button"

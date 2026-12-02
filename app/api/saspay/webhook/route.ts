@@ -1,10 +1,13 @@
 import { NextResponse } from 'next/server'
-import { collection, getDocs, query, updateDoc, where } from 'firebase/firestore'
-import { db, isFirebaseConfigured } from '@/lib/firebase'
 import {
   getSasPayWebhookSecret,
   verifySasPayWebhookSignature,
 } from '@/lib/saspay'
+import { isSupabaseConfigured } from '@/lib/supabase'
+import {
+  findTicketsByTransactionRef,
+  updateServerTicket,
+} from '@/lib/tickets-db'
 
 export async function POST(request: Request) {
   try {
@@ -71,36 +74,31 @@ export async function POST(request: Request) {
       eventName === 'transaction.cancelled' ||
       rawStatus === 'FAILED'
 
-    if ((isSuccess || isFailed) && isFirebaseConfigured && db) {
-      const colRef = collection(db, 'tickets')
-      const q = query(colRef, where('transactionRef', '==', paymentId))
-      const snap = await getDocs(q)
+    if ((isSuccess || isFailed) && isSupabaseConfigured) {
+      const matchingTickets = await findTicketsByTransactionRef(paymentId)
 
-      const updates: Promise<void>[] = []
-      snap.forEach((docSnap) => {
-        const existing = docSnap.data()
-        // Idempotence : ne jamais écraser un billet déjà confirmé
-        if (existing?.status === 'confirmed') return
+      await Promise.all(
+        matchingTickets.map(async (ticket) => {
+          // Idempotence : ne jamais écraser un billet déjà confirmé
+          if (ticket.status === 'confirmed') return
 
-        if (isSuccess) {
-          const patch: {
-            status: 'confirmed'
-            chargedAmount?: string
-            netAmount?: string
-          } = { status: 'confirmed' }
-          if (paymentData?.charged !== undefined) {
-            patch.chargedAmount = String(paymentData.charged)
+          if (isSuccess) {
+            await updateServerTicket(ticket.reference, {
+              status: 'confirmed',
+              chargedAmount:
+                paymentData?.charged !== undefined
+                  ? String(paymentData.charged)
+                  : undefined,
+              netAmount:
+                paymentData?.net_amount !== undefined
+                  ? String(paymentData.net_amount)
+                  : undefined,
+            })
+          } else if (isFailed) {
+            await updateServerTicket(ticket.reference, { status: 'cancelled' })
           }
-          if (paymentData?.net_amount !== undefined) {
-            patch.netAmount = String(paymentData.net_amount)
-          }
-          updates.push(updateDoc(docSnap.ref, patch))
-        } else if (isFailed) {
-          updates.push(updateDoc(docSnap.ref, { status: 'cancelled' }))
-        }
-      })
-
-      await Promise.all(updates)
+        })
+      )
     }
 
     return NextResponse.json({ received: true, updated: true }, { status: 200 })

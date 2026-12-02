@@ -18,7 +18,7 @@ export async function GET() {
   } catch (error) {
     console.error('Erreur lecture billets staff:', error)
     return NextResponse.json(
-      { error: 'Impossible de charger les réservations Firestore.' },
+      { error: 'Impossible de charger les réservations Supabase.' },
       { status: 500 }
     )
   }

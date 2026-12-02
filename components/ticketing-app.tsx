@@ -432,7 +432,7 @@ function PaymentModal({
                   onClick={() => handleVerifyPayment(true)}
                 >
                   {isVerifying
-                    ? 'Confirmation dans Firebase...'
+                    ? 'Confirmation dans Supabase...'
                     : 'Simuler la confirmation SasPay (Mode Test)'}
                 </button>
               ) : (
