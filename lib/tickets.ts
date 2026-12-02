@@ -1,5 +1,11 @@
 export type PassType = 'standard' | 'vip'
-export type PaymentProvider = 'wave' | 'orange' | 'mtn' | 'moov'
+export type PaymentProvider =
+  | 'saspay'
+  | 'wave'
+  | 'orange'
+  | 'mtn'
+  | 'moov'
+  | 'djamo'
 export type TicketStatus = 'pending_payment' | 'confirmed' | 'cancelled'
 
 export interface TicketRecord {

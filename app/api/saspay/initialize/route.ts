@@ -1,4 +1,3 @@
-import crypto from 'crypto'
 import { NextResponse } from 'next/server'
 import { checkRateLimit } from '@/lib/rate-limit'
 import {
@@ -13,16 +12,19 @@ import {
   sanitizeQuantities,
   updateServerTicket,
 } from '@/lib/tickets-db'
-import type { PassType, PaymentProvider } from '@/lib/tickets'
+import type { PassType } from '@/lib/tickets'
 
-const NETWORK_MAP: Record<PaymentProvider, string> = {
-  wave: 'wave_ci',
-  orange: 'orange_ci',
-  mtn: 'mtn_ci',
-  moov: 'moov_ci',
+function resolveAppUrl(request: Request): string {
+  const configured = (process.env.APP_URL || '').trim().replace(/\/$/, '')
+  if (configured && configured.startsWith('http')) {
+    return configured
+  }
+  try {
+    return new URL(request.url).origin.replace(/\/$/, '')
+  } catch {
+    return 'https://mon-ticket-two.vercel.app'
+  }
 }
-
-const VALID_PROVIDERS: PaymentProvider[] = ['wave', 'orange', 'mtn', 'moov']
 
 export async function POST(request: Request) {
   // Protection anti-spam / respect quota SasPay (8 initialisations / 5 min par IP)
@@ -48,28 +50,20 @@ export async function POST(request: Request) {
   try {
     const body = await request.json()
     const {
-      provider,
       name,
       phone,
       email,
       quantities,
       existingReference,
-      idempotencyKey,
-      otp,
     }: {
-      provider: PaymentProvider
       name: string
       phone: string
       email?: string
       quantities: Partial<Record<PassType, number>>
       existingReference?: string
-      idempotencyKey?: string
-      otp?: string
     } = body
 
     if (
-      !provider ||
-      !VALID_PROVIDERS.includes(provider) ||
       !name ||
       name.trim().length < 2 ||
       !phone ||
@@ -80,7 +74,7 @@ export async function POST(request: Request) {
           success: false,
           error: {
             message:
-              'Informations participant ou opérateur Mobile Money invalides.',
+              'Veuillez renseigner votre nom complet et un numéro de téléphone valide.',
           },
         },
         { status: 400 }
@@ -92,40 +86,24 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          error: { message: 'Veuillez sélectionner au moins un pass.' },
+          error: { message: 'Veuillez choisir au moins un pass.' },
         },
         { status: 400 }
       )
     }
 
-    // Orange Money CI exige un code OTP généré via #144*82# option 2 avant le paiement
-    const apiKey = getSasPayApiKey()
-    if (apiKey && provider === 'orange' && (!otp || otp.trim().length < 4)) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: {
-            code: 'prepayment_otp_missing',
-            message:
-              'Orange Money CI exige un code OTP : composez #144*82# puis option 2 sur votre téléphone et saisissez le code reçu.',
-          },
-        },
-        { status: 422 }
-      )
-    }
-
-    // 1. Créer (ou récupérer) le billet côté serveur avec montant calculé côté serveur
+    // 1. Créer (ou récupérer si non payé) le billet côté serveur avec montant calculé côté serveur
     let ticket = existingReference
       ? await getServerTicket(existingReference)
       : null
 
-    if (!ticket) {
+    if (!ticket || ticket.status === 'confirmed') {
       ticket = await createServerTicket({
         name,
         phone,
         quantities: cleanQty,
-        paymentProvider: provider,
-        transactionRef: 'INIT_SASPAY',
+        paymentProvider: 'saspay',
+        transactionRef: 'INIT_CHECKOUT',
       })
     }
 
@@ -134,75 +112,52 @@ export async function POST(request: Request) {
     const formattedPhone = cleanDigits.startsWith('225')
       ? `+${cleanDigits}`
       : `+225${cleanDigits}`
+    const appUrl = resolveAppUrl(request)
+    const returnUrl = `${appUrl}/?payment_return=1&ref=${encodeURIComponent(ticket.reference)}`
 
-    const nameParts = name.trim().split(/\s+/)
-    const firstName = nameParts[0] || 'Invite'
-    const lastName = nameParts.slice(1).join(' ') || 'Highlight'
-    const network = NETWORK_MAP[provider]
-
-    // Mode test si SASPAY_API_KEY n'est pas encore renseignée
+    const apiKey = getSasPayApiKey()
     if (!apiKey) {
-      const mockPaymentId = `saspay_sim_${ticket.reference}_${Date.now()}`
-      const updated =
-        (await updateServerTicket(ticket.reference, {
-          transactionRef: mockPaymentId,
-        })) || { ...ticket, transactionRef: mockPaymentId }
-
-      return NextResponse.json({
-        success: true,
-        simulated: true,
-        ticket: updated,
-        data: {
-          id: mockPaymentId,
-          status: 'PENDING',
-          network,
-          checkout_url: '',
-          message:
-            'Mode test SasPay actif (ajoutez SASPAY_API_KEY dans .env.local pour activer les vrais encaissements Mobile Money).',
-          instructions: `Demande de paiement ${network.toUpperCase()} de ${formatSasPayAmount(serverAmount)} XOF envoyée sur ${formattedPhone}.`,
+      return NextResponse.json(
+        {
+          success: false,
+          error: {
+            message:
+              'La passerelle SasPay n’est pas encore configurée sur le serveur.',
+          },
         },
-      })
+        { status: 500 }
+      )
     }
 
-    // 2. Appel conforme à la spécification SasPay : POST /api/v1/payments/softpay/
-    const resolvedIdempotencyKey =
-      idempotencyKey?.trim() || crypto.randomUUID()
-
-    const saspayPayload: Record<string, unknown> = {
+    // 2. Créer une session officielle SasPay Checkout hébergé : POST /api/v1/checkout-sessions/
+    const checkoutPayload = {
       amount: formatSasPayAmount(serverAmount),
       currency: 'XOF',
       country: 'CI',
-      network,
       description: `Billet Soirée Highlight 2026 (#${ticket.reference})`,
+      customer_email:
+        email?.trim() || `${cleanDigits}@highlight2026.mon-ticket.ci`,
+      customer_name: name.trim(),
+      customer_phone: formattedPhone,
+      return_url: returnUrl,
       metadata: {
         ticket_reference: ticket.reference,
         event: 'highlight-2026',
       },
-      customer: {
-        email: email?.trim() || `${cleanDigits}@highlight2026.mon-ticket.ci`,
-        first_name: firstName,
-        last_name: lastName,
-        phone: formattedPhone,
-      },
     }
 
-    if (otp && otp.trim()) {
-      saspayPayload.otp = otp.trim()
-    }
-
-    const response = await fetch(`${SASPAY_BASE_URL}/payments/softpay/`, {
+    const response = await fetch(`${SASPAY_BASE_URL}/checkout-sessions/`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
-        'Idempotency-Key': resolvedIdempotencyKey,
       },
-      body: JSON.stringify(saspayPayload),
+      body: JSON.stringify(checkoutPayload),
     })
 
     const result = await response.json().catch(() => null)
 
-    if (!response.ok || !result?.success) {
+    if (!response.ok || !result?.success || !result?.data?.checkout_url) {
       const mapped = mapSasPayHttpError(response.status, result)
       return NextResponse.json(
         {
@@ -213,22 +168,25 @@ export async function POST(request: Request) {
       )
     }
 
-    const saspayId = String(result.data?.id || '')
+    const sessionId = String(result.data.id || '')
     const updated =
-      (saspayId
+      (sessionId
         ? await updateServerTicket(ticket.reference, {
-            transactionRef: saspayId,
+            transactionRef: sessionId,
           })
         : ticket) || ticket
 
     return NextResponse.json({
       success: true,
-      simulated: false,
       ticket: updated,
-      data: result.data,
+      data: {
+        id: sessionId,
+        slug: result.data.slug || '',
+        checkout_url: String(result.data.checkout_url),
+      },
     })
   } catch (error) {
-    console.error('Erreur SasPay initialize:', error)
+    console.error('Erreur SasPay checkout-sessions:', error)
     return NextResponse.json(
       {
         success: false,
@@ -236,7 +194,7 @@ export async function POST(request: Request) {
           message:
             error instanceof Error
               ? error.message
-              : 'Erreur serveur lors de la connexion à SasPay.',
+              : 'Erreur serveur lors de la création de la page de paiement SasPay.',
         },
       },
       { status: 500 }

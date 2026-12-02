@@ -6,8 +6,10 @@ import {
 import { isSupabaseConfigured } from '@/lib/supabase'
 import {
   findTicketsByTransactionRef,
+  getServerTicket,
   updateServerTicket,
 } from '@/lib/tickets-db'
+import type { TicketRecord } from '@/lib/tickets'
 
 export async function POST(request: Request) {
   try {
@@ -55,30 +57,62 @@ export async function POST(request: Request) {
       return NextResponse.json({ received: true, test: true }, { status: 200 })
     }
 
-    const paymentId: string | undefined =
-      paymentData?.id || paymentData?.payment_id
-
-    if (!paymentId) {
-      return NextResponse.json(
-        { received: true, updated: false, reason: 'No payment id in payload' },
-        { status: 200 }
-      )
-    }
-
-    // 4. Traitement idempotent : seul `transaction.success` (ou status === 'SUCCESS') confirme le billet
     const rawStatus = String(paymentData?.status || '').toUpperCase()
     const isSuccess =
-      eventName === 'transaction.success' || rawStatus === 'SUCCESS'
+      eventName === 'transaction.success' ||
+      rawStatus === 'SUCCESS' ||
+      rawStatus === 'COMPLETED' ||
+      rawStatus === 'PAID'
     const isFailed =
       eventName === 'transaction.failed' ||
       eventName === 'transaction.cancelled' ||
       rawStatus === 'FAILED'
 
     if ((isSuccess || isFailed) && isSupabaseConfigured) {
-      const matchingTickets = await findTicketsByTransactionRef(paymentId)
+      const ticketsMap = new Map<string, TicketRecord>()
+
+      // Recherche 1 : via metadata.ticket_reference (fiable pour Checkout hébergé ET Softpay)
+      const metaRef =
+        typeof paymentData?.metadata?.ticket_reference === 'string'
+          ? paymentData.metadata.ticket_reference
+          : null
+      if (metaRef) {
+        const byRef = await getServerTicket(metaRef)
+        if (byRef) ticketsMap.set(byRef.reference, byRef)
+      }
+
+      // Recherche 2 : via checkout_session (ID de session stocké dans transaction_ref)
+      const checkoutSessionId =
+        typeof paymentData?.checkout_session === 'string'
+          ? paymentData.checkout_session
+          : typeof paymentData?.checkout_session?.id === 'string'
+            ? paymentData.checkout_session.id
+            : null
+      if (checkoutSessionId) {
+        const bySession = await findTicketsByTransactionRef(checkoutSessionId)
+        for (const t of bySession) ticketsMap.set(t.reference, t)
+      }
+
+      // Recherche 3 : via payment id (rétrocompatibilité Softpay)
+      const paymentId =
+        typeof paymentData?.id === 'string'
+          ? paymentData.id
+          : typeof paymentData?.payment_id === 'string'
+            ? paymentData.payment_id
+            : null
+      if (paymentId) {
+        const byPayment = await findTicketsByTransactionRef(paymentId)
+        for (const t of byPayment) ticketsMap.set(t.reference, t)
+      }
+
+      const rawCharged =
+        paymentData?.debited_amount ??
+        paymentData?.amounts?.charged ??
+        paymentData?.charged
+      const rawNet = paymentData?.net_amount ?? paymentData?.amounts?.net
 
       await Promise.all(
-        matchingTickets.map(async (ticket) => {
+        Array.from(ticketsMap.values()).map(async (ticket) => {
           // Idempotence : ne jamais écraser un billet déjà confirmé
           if (ticket.status === 'confirmed') return
 
@@ -86,12 +120,12 @@ export async function POST(request: Request) {
             await updateServerTicket(ticket.reference, {
               status: 'confirmed',
               chargedAmount:
-                paymentData?.charged !== undefined
-                  ? String(paymentData.charged)
+                rawCharged !== undefined && rawCharged !== null
+                  ? String(rawCharged)
                   : undefined,
               netAmount:
-                paymentData?.net_amount !== undefined
-                  ? String(paymentData.net_amount)
+                rawNet !== undefined && rawNet !== null
+                  ? String(rawNet)
                   : undefined,
             })
           } else if (isFailed) {

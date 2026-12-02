@@ -98,7 +98,8 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .booking-heading > p { margin: 0 0 2px; color: #777780; font-size: 9px; }
 .booking-layout { display: grid; grid-template-columns: 1.04fr .96fr; gap: 14px; }
 .pass-options { display: flex; flex-direction: column; gap: 10px; }
-.pass-card, .buyer-card { border: 1px solid #26262b; border-radius: 7px; background: #151518; }
+.pass-card, .buyer-card { border: 1px solid #26262b; border-radius: 7px; background: #151518; transition: border-color .15s ease, background .15s ease; }
+.pass-card.is-selected { border-color: #7f1d2d; background: #191316; }
 .pass-card { padding: 17px 18px 13px; }
 .pass-card-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .pass-type { color: #b4b4bc; font-size: 8px; font-weight: 700; letter-spacing: .9px; }

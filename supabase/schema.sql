@@ -36,7 +36,7 @@ create table if not exists public.tickets (
     total_amount = (standard_qty * 3000 + vip_qty * 5000)
   ),
   constraint tickets_valid_provider check (
-    payment_provider in ('wave', 'orange', 'mtn', 'moov')
+    payment_provider in ('saspay', 'wave', 'orange', 'mtn', 'moov', 'djamo')
   ),
   constraint tickets_valid_status check (
     status in ('pending_payment', 'confirmed', 'cancelled')

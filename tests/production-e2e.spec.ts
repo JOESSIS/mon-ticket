@@ -21,24 +21,38 @@ test.describe('Soirée Highlight 2026 — Production E2E & Sécurité', () => {
     expect(headers['strict-transport-security']).toContain('max-age=')
 
     // Contenu officiel mis à jour
-    await expect(page.getByRole('heading', { name: /SOIRÉE\s*HIGHLIGHT\s*2026/i })).toBeVisible()
-    await expect(page.getByText("ÉLÉGANCE À L'AFRICAINE", { exact: false })).toBeVisible()
     await expect(
-      page.getByText('Sortez vos plus belles tenues africaines', { exact: false }).first()
+      page.getByRole('heading', { name: /SOIRÉE\s*HIGHLIGHT\s*2026/i })
     ).toBeVisible()
     await expect(
-      page.getByText('Ce pass est dédié à toute personne ayant un invité hors de BLOOM.')
+      page.getByText("ÉLÉGANCE À L'AFRICAINE", { exact: false })
+    ).toBeVisible()
+    await expect(
+      page
+        .getByText('Sortez vos plus belles tenues africaines', { exact: false })
+        .first()
+    ).toBeVisible()
+    await expect(
+      page.getByText(
+        'Ce pass est dédié à toute personne ayant un invité hors de BLOOM.'
+      )
     ).toBeVisible()
 
     // Nouvelle affiche & nouveau logo MonTicket chargés sans erreur (naturalWidth > 0)
-    const posterImg = page.locator('img[src="/events/highlight-2026-poster.jpg"]').first()
+    const posterImg = page
+      .locator('img[src="/events/highlight-2026-poster.jpg"]')
+      .first()
     await expect(posterImg).toBeVisible()
-    const posterWidth = await posterImg.evaluate((el: HTMLImageElement) => el.naturalWidth)
+    const posterWidth = await posterImg.evaluate(
+      (el: HTMLImageElement) => el.naturalWidth
+    )
     expect(posterWidth).toBeGreaterThan(100)
 
     const logoImg = page.locator('img[src="/logo-monticket.jpg"]').first()
     await expect(logoImg).toBeVisible()
-    const logoWidth = await logoImg.evaluate((el: HTMLImageElement) => el.naturalWidth)
+    const logoWidth = await logoImg.evaluate(
+      (el: HTMLImageElement) => el.naturalWidth
+    )
     expect(logoWidth).toBeGreaterThan(50)
 
     // Aucune trace de l'espace admin sur le site public
@@ -49,7 +63,9 @@ test.describe('Soirée Highlight 2026 — Production E2E & Sécurité', () => {
 
     // Aucun débordement horizontal (responsive mobile & desktop)
     const hasOverflow = await page.evaluate(
-      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2
+      () =>
+        document.documentElement.scrollWidth >
+        document.documentElement.clientWidth + 2
     )
     expect(hasOverflow).toBe(false)
     expect(consoleErrors).toEqual([])
@@ -65,31 +81,48 @@ test.describe('Soirée Highlight 2026 — Production E2E & Sécurité', () => {
     await expect(
       page.getByText('Téléchargement verrouillé — Paiement non confirmé')
     ).toBeVisible()
+    await expect(page.getByText('Aucun pass sélectionné')).toBeVisible()
     await expect(
       page.getByRole('button', { name: /Télécharger mon billet/i })
     ).toHaveCount(0)
   })
 
-  test('3. Modale de paiement SasPay : sélection opérateurs & OTP Orange Money CI (#144*82#)', async ({
+  test('3. Choix libre du pass (aucun billet présélectionné) & flux paiement direct 1 clic', async ({
     page,
   }) => {
     await page.goto('/', { waitUntil: 'networkidle' })
-    await page.getByLabel('Nom complet').fill('Test Visiteur')
-    await page.getByLabel('Numéro de téléphone').fill('0701020304')
-    await page.getByRole('button', { name: 'Payer via Mobile Money' }).click()
 
-    await expect(page.getByText('PAIEMENT SÉCURISÉ SASPAY')).toBeVisible()
+    // À l'ouverture : les deux pass démarrent à 0 et le bouton paiement est désactivé
+    const outputs = page.locator('.quantity-control output')
+    await expect(outputs).toHaveCount(2)
+    await expect(outputs.nth(0)).toHaveText('0')
+    await expect(outputs.nth(1)).toHaveText('0')
 
-    // Sélectionner Orange Money -> affiche l'instruction OTP #144*82#
-    await page.getByRole('button', { name: 'Orange Money' }).click()
-    await expect(page.getByText('#144*82#')).toBeVisible()
-    await expect(page.getByLabel(/Code OTP Orange Money/i)).toBeVisible()
+    const totalEl = page.locator('.total-line strong')
+    await expect(totalEl).toHaveText('0 F CFA')
 
-    // Sélectionner Wave -> pas de champ OTP
-    await page.getByRole('button', { name: 'Wave' }).click()
-    await expect(page.getByLabel(/Code OTP Orange Money/i)).toHaveCount(0)
+    const payBtn = page.getByRole('button', { name: 'Payer via Mobile Money' })
+    await expect(payBtn).toBeDisabled()
+    await expect(
+      page.getByText('Choisissez au moins un pass ci-dessus pour continuer.')
+    ).toBeVisible()
 
-    await page.getByRole('button', { name: 'Fermer' }).click()
+    // Sélectionner 1 Pass Single (3 000 F CFA) -> total mis à jour et bouton activé
+    await page.getByRole('button', { name: 'Ajouter un pass standard' }).click()
+    await expect(outputs.nth(0)).toHaveText('1')
+    await expect(totalEl).toContainText('3')
+    await expect(payBtn).toBeEnabled()
+
+    // Ajouter aussi 1 Pass Pour Deux (5 000 F CFA) -> total = 8 000 F CFA
+    await page.getByRole('button', { name: 'Ajouter un pass vip' }).click()
+    await expect(outputs.nth(1)).toHaveText('1')
+    await expect(totalEl).toContainText('8')
+
+    // Validation formulaire avant appel SasPay (ne déclenche pas de paiement réel si nom vide)
+    await payBtn.click()
+    await expect(
+      page.getByText('Veuillez renseigner votre nom complet.')
+    ).toBeVisible()
   })
 
   test('4. Sécurité routes : /admin redirige vers /, robots.txt et /api/health Supabase', async ({
@@ -119,12 +152,15 @@ test.describe('Soirée Highlight 2026 — Production E2E & Sécurité', () => {
   test('5. Portail Staff /portail-staff-26 : noindex, code serveur, persistance session et verrouillage', async ({
     page,
   }) => {
-    const res = await page.goto('/portail-staff-26', { waitUntil: 'networkidle' })
+    const res = await page.goto('/portail-staff-26', {
+      waitUntil: 'networkidle',
+    })
     expect(res?.status()).toBe(200)
     expect(res?.headers()['x-robots-tag']).toContain('noindex')
 
-    // Vérifier meta robots noindex
-    const robotsMeta = await page.locator('meta[name="robots"]').getAttribute('content')
+    const robotsMeta = await page
+      .locator('meta[name="robots"]')
+      .getAttribute('content')
     expect(robotsMeta?.toLowerCase()).toContain('noindex')
 
     // Écran verrouillé uniquement : champ code + Valider
@@ -140,12 +176,16 @@ test.describe('Soirée Highlight 2026 — Production E2E & Sécurité', () => {
     // Bon code déverrouille le tableau de bord Supabase
     await codeInput.fill(ADMIN_CODE)
     await page.getByRole('button', { name: 'Valider' }).click()
-    await expect(page.getByText('Tableau de bord & Contrôle d\'accès')).toBeVisible()
+    await expect(
+      page.getByText("Tableau de bord & Contrôle d'accès")
+    ).toBeVisible()
     await expect(page.getByText('Supabase Sécurisé')).toBeVisible()
 
     // Persistance de session après rechargement de page (cookie HttpOnly)
     await page.reload({ waitUntil: 'networkidle' })
-    await expect(page.getByText('Tableau de bord & Contrôle d\'accès')).toBeVisible()
+    await expect(
+      page.getByText("Tableau de bord & Contrôle d'accès")
+    ).toBeVisible()
 
     // Verrouiller / Quitter referme immédiatement l'accès
     await page.getByRole('button', { name: /Verrouiller \/ Quitter/i }).click()

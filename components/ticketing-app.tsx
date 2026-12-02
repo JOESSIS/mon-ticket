@@ -1,13 +1,13 @@
 'use client'
 
-import { useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowDownToLine,
   ArrowLeft,
   CalendarDays,
   CheckCircle2,
   Clock3,
-  ExternalLink,
+  Loader2,
   Lock,
   MapPin,
   Minus,
@@ -18,11 +18,7 @@ import {
   X,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import type {
-  PassType,
-  PaymentProvider,
-  TicketRecord,
-} from '@/lib/tickets'
+import type { PassType, TicketRecord } from '@/lib/tickets'
 
 const POSTER_SRC = '/events/highlight-2026-poster.jpg'
 const LOGO_SRC = '/logo-monticket.jpg'
@@ -32,13 +28,6 @@ type View = 'event' | 'ticket'
 const prices: Record<PassType, number> = { standard: 3000, vip: 5000 }
 const formatPrice = (amount: number) =>
   `${new Intl.NumberFormat('fr-FR').format(amount)} F CFA`
-
-const PROVIDERS: { id: PaymentProvider; label: string }[] = [
-  { id: 'wave', label: 'Wave' },
-  { id: 'orange', label: 'Orange Money' },
-  { id: 'mtn', label: 'MTN MoMo' },
-  { id: 'moov', label: 'Moov Money' },
-]
 
 function Brand() {
   return (
@@ -71,13 +60,13 @@ function StatusBadge({
     )
   }
   if (status === 'cancelled') {
-    return <span className="status-badge is-cancelled">Paiement échoué / Annulé</span>
+    return (
+      <span className="status-badge is-cancelled">
+        Paiement échoué / Annulé
+      </span>
+    )
   }
-  return (
-    <span className="status-badge is-pending">
-      En attente de paiement
-    </span>
-  )
+  return <span className="status-badge is-pending">En attente de paiement</span>
 }
 
 function Tabs({
@@ -124,176 +113,85 @@ function Header({ onFindTicket }: { onFindTicket: () => void }) {
   )
 }
 
-function PaymentModal({
-  total,
-  name,
-  phone,
-  quantities,
+function PaymentReturnModal({
+  reference,
+  onConfirmed,
   onClose,
-  onSuccess,
 }: {
-  total: number
-  name: string
-  phone: string
-  quantities: Record<PassType, number>
+  reference: string
+  onConfirmed: (ticket: TicketRecord) => void
   onClose: () => void
-  onSuccess: (ticket: TicketRecord) => void
 }) {
-  const [provider, setProvider] = useState<PaymentProvider>('wave')
-  const [otp, setOtp] = useState('')
-  const [step, setStep] = useState<'select' | 'awaiting'>('select')
-  const [isInitiating, setIsInitiating] = useState(false)
-  const [isVerifying, setIsVerifying] = useState(false)
-  const [isRetrying, setIsRetrying] = useState(false)
-  const [paymentFailed, setPaymentFailed] = useState(false)
-  const [createdTicket, setCreatedTicket] = useState<TicketRecord | null>(null)
-  const [paymentData, setPaymentData] = useState<{
-    id: string
-    status: string
-    checkout_url?: string
-    instructions?: string
-    message?: string
-    simulated?: boolean
-  } | null>(null)
-  const [err, setErr] = useState('')
-
-  // Clé d'idempotence unique par intention de paiement (réutilisée en cas de retry réseau)
-  const idempotencyKeyRef = useRef<string>(
-    typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID()
-      : `hl26-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  const [state, setState] = useState<'checking' | 'pending' | 'failed'>(
+    'checking'
   )
+  const [message, setMessage] = useState(
+    'Confirmation de votre paiement auprès de SasPay en cours...'
+  )
+  const [attempt, setAttempt] = useState(0)
 
-  const handleInitiateSasPay = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (provider === 'orange' && otp.trim().length < 4) {
-      setErr(
-        'Composez #144*82# puis choisissez l’option 2 sur votre téléphone Orange Money et saisissez le code OTP reçu.'
+  const checkOnce = useCallback(async () => {
+    try {
+      const res = await fetch(
+        `/api/saspay/verify?reference=${encodeURIComponent(reference)}`,
+        { cache: 'no-store' }
       )
-      return
-    }
-    setIsInitiating(true)
-    setErr('')
-    setPaymentFailed(false)
-    try {
-      const res = await fetch('/api/saspay/initialize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider,
-          name,
-          phone,
-          quantities,
-          existingReference: createdTicket?.reference,
-          idempotencyKey: idempotencyKeyRef.current,
-          otp: provider === 'orange' ? otp.trim() : undefined,
-        }),
-      })
       const json = await res.json()
+      const status = String(json?.data?.status || '').toUpperCase()
 
-      if (!res.ok || !json.success || !json.ticket) {
-        setErr(
-          json?.error?.message ||
-            'Impossible de lancer le paiement SasPay. Vérifiez votre numéro ou réessayez.'
+      if (res.ok && json.success && status === 'SUCCESS' && json.ticket) {
+        onConfirmed(json.ticket as TicketRecord)
+        return 'done'
+      }
+      if (status === 'FAILED') {
+        setState('failed')
+        setMessage(
+          'Votre paiement n’a pas abouti ou a été annulé. Vous pouvez réessayer à tout moment.'
         )
-        setIsInitiating(false)
-        return
+        return 'stop'
       }
-
-      setCreatedTicket(json.ticket as TicketRecord)
-      setPaymentData({
-        ...json.data,
-        simulated: Boolean(json.simulated),
-      })
-      setStep('awaiting')
-
-      // Conformément au skill SasPay : si checkout_url est non vide (ex. Wave / Orange Money), ouvrir la page
-      if (json.data?.checkout_url) {
-        window.open(json.data.checkout_url, '_blank', 'noopener,noreferrer')
-      }
-    } catch (error) {
-      console.error('Erreur initialisation SasPay:', error)
-      setErr('Erreur réseau lors de la connexion à SasPay.')
-    } finally {
-      setIsInitiating(false)
-    }
-  }
-
-  const handleVerifyPayment = async (simulateSuccess = false) => {
-    if (!paymentData || !createdTicket) return
-    setIsVerifying(true)
-    setErr('')
-    try {
-      const url = `/api/saspay/verify?paymentId=${encodeURIComponent(
-        paymentData.id
-      )}&reference=${encodeURIComponent(createdTicket.reference)}${
-        simulateSuccess ? '&simulateSuccess=true' : ''
-      }`
-      const res = await fetch(url)
-      const json = await res.json()
-
-      if (!res.ok || !json.success) {
-        setErr(
-          json?.error?.message ||
-            'Impossible de vérifier la transaction SasPay pour le moment.'
-        )
-        return
-      }
-
-      const status = String(json.data?.status || '').toUpperCase()
-      if (status === 'SUCCESS') {
-        const confirmedTicket: TicketRecord = json.ticket || {
-          ...createdTicket,
-          status: 'confirmed',
-        }
-        onSuccess(confirmedTicket)
-      } else if (status === 'FAILED') {
-        setPaymentFailed(true)
-        setErr('Le paiement a échoué ou a été refusé par l’opérateur.')
-      } else {
-        setErr(
-          'Paiement toujours en attente (PENDING). Finalisez le paiement sur votre téléphone ou la page SasPay puis revérifiez.'
-        )
-      }
-    } catch (error) {
-      console.error('Erreur vérification SasPay:', error)
-      setErr('Erreur lors de la vérification du statut SasPay.')
-    } finally {
-      setIsVerifying(false)
-    }
-  }
-
-  const handleRetryPayment = async () => {
-    if (!paymentData) return
-    setIsRetrying(true)
-    setErr('')
-    try {
-      const res = await fetch('/api/saspay/retry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          paymentId: paymentData.id,
-          idempotencyKey: `${idempotencyKeyRef.current}-retry`,
-        }),
-      })
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        setErr(
-          json?.error?.message || 'Impossible de relancer ce paiement SasPay.'
-        )
-        return
-      }
-      setPaymentFailed(false)
-      if (json.data?.checkout_url) {
-        setPaymentData((prev) =>
-          prev ? { ...prev, checkout_url: json.data.checkout_url } : prev
-        )
-        window.open(json.data.checkout_url, '_blank', 'noopener,noreferrer')
-      }
+      return 'pending'
     } catch {
-      setErr('Erreur réseau lors de la relance du paiement.')
-    } finally {
-      setIsRetrying(false)
+      return 'pending'
+    }
+  }, [reference, onConfirmed])
+
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    const poll = async (count: number) => {
+      if (!active) return
+      const outcome = await checkOnce()
+      if (!active || outcome === 'done' || outcome === 'stop') return
+
+      if (count < 10) {
+        setAttempt(count + 1)
+        timer = setTimeout(() => poll(count + 1), 3000)
+      } else {
+        setState('pending')
+        setMessage(
+          'Votre paiement est toujours en cours de validation par votre opérateur Mobile Money. Patientez quelques instants puis cliquez sur « Actualiser le statut ».'
+        )
+      }
+    }
+
+    poll(0)
+    return () => {
+      active = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [checkOnce])
+
+  const handleManualRecheck = async () => {
+    setState('checking')
+    setMessage('Vérification en cours...')
+    const outcome = await checkOnce()
+    if (outcome === 'pending') {
+      setState('pending')
+      setMessage(
+        'Toujours en attente de confirmation opérateur. Dès que le paiement est validé, votre billet PDF se débloquera automatiquement (accessible aussi via « Retrouver mon billet »).'
+      )
     }
   }
 
@@ -302,11 +200,13 @@ function PaymentModal({
       <div className="modal-card">
         <div className="modal-header">
           <div>
-            <p className="eyebrow">PAIEMENT SÉCURISÉ SASPAY</p>
+            <p className="eyebrow">RETOUR DE PAIEMENT · #{reference}</p>
             <h3>
-              {step === 'select'
-                ? 'Choisissez votre réseau Mobile Money'
-                : 'Validation du paiement Mobile Money'}
+              {state === 'checking'
+                ? 'Vérification automatique...'
+                : state === 'failed'
+                  ? 'Paiement non abouti'
+                  : 'Validation en attente'}
             </h3>
           </div>
           <button className="modal-close" onClick={onClose} aria-label="Fermer">
@@ -314,188 +214,43 @@ function PaymentModal({
           </button>
         </div>
 
-        {step === 'select' ? (
-          <form onSubmit={handleInitiateSasPay}>
-            <label className="field-label">
-              1. Sélectionnez votre opérateur en Côte d&apos;Ivoire
-            </label>
-            <div className="provider-grid">
-              {PROVIDERS.map((p) => (
-                <button
-                  type="button"
-                  key={p.id}
-                  className={
-                    provider === p.id
-                      ? 'provider-btn is-selected'
-                      : 'provider-btn'
-                  }
-                  onClick={() => setProvider(p.id)}
-                >
-                  <span>{p.label}</span>
-                </button>
-              ))}
+        <div className="merchant-box" style={{ textAlign: 'center' }}>
+          {state === 'checking' && (
+            <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 8 }}>
+              <Loader2 size={24} className="animate-spin" />
             </div>
+          )}
+          <p style={{ marginTop: 0 }}>{message}</p>
+          {state === 'checking' && attempt > 0 && (
+            <small style={{ marginTop: 8 }}>
+              Vérification {attempt}/10...
+            </small>
+          )}
+        </div>
 
-            <div className="merchant-box">
-              <small>RÉCAPITULATIF SASPAY</small>
-              <strong>{formatPrice(total)}</strong>
-              <p>
-                Participant : <strong>{name}</strong> (+225 {phone})
-                <br />
-                Opérateur :{' '}
-                <strong>
-                  {PROVIDERS.find((p) => p.id === provider)?.label}
-                </strong>
-                <br />
-                Votre billet officiel avec QR code sera débloqué et
-                téléchargeable en PDF uniquement après confirmation du paiement
-                (frais opérateur Mobile Money en sus).
-              </p>
-            </div>
-
-            {provider === 'orange' && (
-              <div style={{ marginBottom: 10 }}>
-                <label className="field-label" htmlFor="orange-otp">
-                  2. Code OTP Orange Money (obligatoire)
-                </label>
-                <p
-                  style={{
-                    margin: '0 0 6px',
-                    color: '#f6c467',
-                    fontSize: 8.5,
-                    lineHeight: 1.5,
-                  }}
-                >
-                  Sur votre téléphone, composez <strong>#144*82#</strong> puis
-                  choisissez l&apos;option <strong>2</strong> pour obtenir votre
-                  code de paiement.
-                </p>
-                <input
-                  id="orange-otp"
-                  className="buyer-input"
-                  inputMode="numeric"
-                  placeholder="Ex. 1234"
-                  value={otp}
-                  onChange={(e) => setOtp(e.target.value)}
-                />
-              </div>
-            )}
-
-            {err && <p className="form-error">{err}</p>}
-
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
+          {state === 'pending' && (
             <button
-              type="submit"
+              type="button"
               className="payment-button"
-              disabled={isInitiating}
-              style={{ marginTop: 12 }}
+              onClick={handleManualRecheck}
             >
-              {isInitiating
-                ? 'Connexion à SasPay en cours...'
-                : `Payer ${formatPrice(total)} avec ${
-                    PROVIDERS.find((p) => p.id === provider)?.label
-                  }`}
+              <RefreshCw
+                size={13}
+                style={{ display: 'inline', verticalAlign: '-2px', marginRight: 6 }}
+              />
+              Actualiser le statut
             </button>
-          </form>
-        ) : (
-          <div>
-            <div className="merchant-box">
-              <small>TRANSACTION SASPAY INITIALISÉE</small>
-              <strong>
-                Réf. Billet #{createdTicket?.reference} · {formatPrice(total)}
-              </strong>
-              <p>
-                {paymentData?.instructions ||
-                  `Veuillez finaliser le paiement Mobile Money sur le +225 ${phone} pour débloquer votre billet PDF.`}
-              </p>
-              {paymentData?.checkout_url && (
-                <div style={{ marginTop: 10 }}>
-                  <a
-                    href={paymentData.checkout_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="button-primary"
-                    style={{
-                      width: '100%',
-                      minHeight: 34,
-                      textDecoration: 'none',
-                    }}
-                  >
-                    <ExternalLink size={13} /> Ouvrir la page de paiement SasPay
-                  </a>
-                </div>
-              )}
-              {paymentData?.simulated && (
-                <p
-                  style={{
-                    marginTop: 8,
-                    padding: '6px 8px',
-                    borderRadius: 4,
-                    background: '#1c160c',
-                    border: '1px solid #3e3017',
-                    color: '#e5c07b',
-                  }}
-                >
-                  {paymentData.message}
-                </p>
-              )}
-            </div>
-
-            {err && <p className="form-error">{err}</p>}
-
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                marginTop: 12,
-              }}
-            >
-              {paymentFailed ? (
-                <button
-                  type="button"
-                  className="payment-button"
-                  disabled={isRetrying}
-                  onClick={handleRetryPayment}
-                >
-                  {isRetrying
-                    ? 'Relance du paiement...'
-                    : 'Réessayer le paiement'}
-                </button>
-              ) : paymentData?.simulated ? (
-                <button
-                  type="button"
-                  className="payment-button"
-                  disabled={isVerifying}
-                  onClick={() => handleVerifyPayment(true)}
-                >
-                  {isVerifying
-                    ? 'Confirmation dans Supabase...'
-                    : 'Simuler la confirmation SasPay (Mode Test)'}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="payment-button"
-                  disabled={isVerifying}
-                  onClick={() => handleVerifyPayment(false)}
-                >
-                  {isVerifying
-                    ? 'Vérification auprès de SasPay...'
-                    : 'J’ai payé — Vérifier et débloquer mon billet PDF'}
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="btn-xs"
-                style={{ padding: '9px', textAlign: 'center' }}
-                onClick={onClose}
-              >
-                Fermer (vous pourrez retrouver votre billet après paiement)
-              </button>
-            </div>
-          </div>
-        )}
+          )}
+          <button
+            type="button"
+            className={state === 'failed' ? 'payment-button' : 'btn-xs'}
+            style={{ padding: '9px', textAlign: 'center' }}
+            onClick={onClose}
+          >
+            {state === 'failed' ? 'Réessayer le paiement' : 'Fermer'}
+          </button>
+        </div>
       </div>
     </div>
   )
@@ -610,6 +365,7 @@ function EventPage({
   quantities,
   setQuantities,
   onStartPayment,
+  isRedirecting,
   formError,
 }: {
   onReserve: () => void
@@ -620,6 +376,7 @@ function EventPage({
   quantities: Record<PassType, number>
   setQuantities: (value: Record<PassType, number>) => void
   onStartPayment: () => void
+  isRedirecting: boolean
   formError: string
 }) {
   const total = useMemo(
@@ -628,7 +385,7 @@ function EventPage({
     [quantities]
   )
   const updateQuantity = (type: PassType, value: number) =>
-    setQuantities({ ...quantities, [type]: Math.max(0, value) })
+    setQuantities({ ...quantities, [type]: Math.max(0, Math.min(20, value)) })
 
   return (
     <>
@@ -709,12 +466,19 @@ function EventPage({
               <p className="eyebrow">BILLETTERIE</p>
               <h2>Choisissez votre pass</h2>
             </div>
-            <p>Réservez votre place pour le dîner gala.</p>
+            <p>Sélectionnez votre catégorie de pass puis réglez en ligne.</p>
           </div>
           <div className="booking-layout">
             <div className="pass-options">
               {(['standard', 'vip'] as PassType[]).map((type) => (
-                <article className="pass-card" key={type}>
+                <article
+                  className={
+                    quantities[type] > 0
+                      ? 'pass-card is-selected'
+                      : 'pass-card'
+                  }
+                  key={type}
+                >
                   <div className="pass-card-top">
                     <span className="pass-type">
                       {type === 'standard' ? 'PASS SINGLE' : 'PASS POUR DEUX'}
@@ -730,6 +494,7 @@ function EventPage({
                     <span>Quantité</span>
                     <div className="quantity-control">
                       <button
+                        type="button"
                         onClick={() =>
                           updateQuantity(type, quantities[type] - 1)
                         }
@@ -740,6 +505,7 @@ function EventPage({
                       </button>
                       <output aria-live="polite">{quantities[type]}</output>
                       <button
+                        type="button"
                         onClick={() =>
                           updateQuantity(type, quantities[type] + 1)
                         }
@@ -786,16 +552,19 @@ function EventPage({
                 className="payment-button"
                 type="button"
                 onClick={onStartPayment}
-                disabled={total === 0}
+                disabled={total === 0 || isRedirecting}
               >
-                Payer via Mobile Money
+                {isRedirecting
+                  ? 'Redirection vers la page de paiement...'
+                  : 'Payer via Mobile Money'}
               </button>
               <p className="payment-note">
                 Wave <i /> Orange Money <i /> MTN <i /> Moov
               </p>
               <p className="preview-note">
-                Paiement sécurisé — votre billet PDF est débloqué dès
-                confirmation.
+                {total === 0
+                  ? 'Choisissez au moins un pass ci-dessus pour continuer.'
+                  : 'Redirection sécurisée vers SasPay — votre billet PDF se débloque automatiquement après paiement.'}
               </p>
             </div>
           </div>
@@ -825,7 +594,7 @@ function formatPassSummary(quantities: Record<PassType, number>): string {
       `${quantities.standard}x PASS SINGLE (${formatPrice(prices.standard)})`
     )
   }
-  if (parts.length === 0) return 'PASS 5 000 F CFA'
+  if (parts.length === 0) return 'Aucun pass sélectionné'
   return parts.join(' + ')
 }
 
@@ -856,19 +625,22 @@ function TicketPreview({
     : formatPassSummary(fallbackQuantities)
 
   const handleRecheckPayment = async () => {
-    if (!ticket || !ticket.transactionRef) return
+    if (!ticket) return
     setCheckingStatus(true)
     setStatusMessage('')
     try {
       const res = await fetch(
-        `/api/saspay/verify?paymentId=${encodeURIComponent(
-          ticket.transactionRef
-        )}&reference=${encodeURIComponent(ticket.reference)}`
+        `/api/saspay/verify?reference=${encodeURIComponent(ticket.reference)}`,
+        { cache: 'no-store' }
       )
       const json = await res.json()
       const status = String(json?.data?.status || '').toUpperCase()
       if (res.ok && json.success && status === 'SUCCESS') {
         onTicketUpdated(json.ticket || { ...ticket, status: 'confirmed' })
+      } else if (status === 'FAILED') {
+        setStatusMessage(
+          'Ce paiement a échoué ou a été annulé. Veuillez effectuer une nouvelle réservation.'
+        )
       } else {
         setStatusMessage(
           'Votre paiement n’est pas encore confirmé. Veuillez finaliser votre transaction Mobile Money puis réessayer.'
@@ -982,8 +754,7 @@ function TicketPreview({
             <strong className="ticket-pass">{passLabel}</strong>
             {ticket && isPaid && (
               <small style={{ color: '#a1a1aa' }}>
-                Payé : {formatPrice(ticket.totalAmount)} (
-                {ticket.paymentProvider.toUpperCase()})
+                Payé : {formatPrice(ticket.totalAmount)}
               </small>
             )}
           </div>
@@ -1013,7 +784,11 @@ function TicketPreview({
             <strong>
               <Lock
                 size={13}
-                style={{ display: 'inline', verticalAlign: '-2px', marginRight: 5 }}
+                style={{
+                  display: 'inline',
+                  verticalAlign: '-2px',
+                  marginRight: 5,
+                }}
               />
               Téléchargement verrouillé — Paiement non confirmé
             </strong>
@@ -1039,7 +814,7 @@ function TicketPreview({
                     <RefreshCw size={14} />{' '}
                     {checkingStatus
                       ? 'Vérification en cours...'
-                      : 'Vérifier mon paiement'}
+                      : 'Actualiser le statut du paiement'}
                   </button>
                 </div>
               </>
@@ -1074,13 +849,15 @@ export default function TicketingApp() {
   const [view, setView] = useState<View>('event')
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
+  // Aucun billet présélectionné par défaut : chaque participant choisit librement son pass
   const [quantities, setQuantities] = useState<Record<PassType, number>>({
     standard: 0,
-    vip: 1,
+    vip: 0,
   })
   const [currentTicket, setCurrentTicket] = useState<TicketRecord | null>(null)
-  const [showPaymentModal, setShowPaymentModal] = useState(false)
+  const [returnRef, setReturnRef] = useState<string | null>(null)
   const [showLookupModal, setShowLookupModal] = useState(false)
+  const [isRedirecting, setIsRedirecting] = useState(false)
   const [formError, setFormError] = useState('')
 
   const totalAmount = useMemo(
@@ -1088,6 +865,18 @@ export default function TicketingApp() {
       quantities.standard * prices.standard + quantities.vip * prices.vip,
     [quantities]
   )
+
+  // Détecte automatiquement le retour depuis la page de paiement SasPay Checkout
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const isReturn = params.get('payment_return') === '1'
+    const ref = params.get('ref')?.trim().toUpperCase()
+    if (isReturn && ref) {
+      setReturnRef(ref)
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+  }, [])
 
   const navigate = (next: View) => {
     setView(next)
@@ -1108,7 +897,7 @@ export default function TicketingApp() {
     }, 50)
   }
 
-  const handleStartPayment = () => {
+  const handleStartPayment = async () => {
     if (totalAmount <= 0) {
       setFormError('Veuillez sélectionner au moins un pass.')
       return
@@ -1121,8 +910,39 @@ export default function TicketingApp() {
       setFormError('Veuillez renseigner un numéro de téléphone valide.')
       return
     }
+
     setFormError('')
-    setShowPaymentModal(true)
+    setIsRedirecting(true)
+
+    try {
+      const res = await fetch('/api/saspay/initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          phone,
+          quantities,
+        }),
+      })
+      const json = await res.json()
+
+      if (!res.ok || !json.success || !json.data?.checkout_url) {
+        setFormError(
+          json?.error?.message ||
+            'Impossible d’ouvrir la page de paiement SasPay. Veuillez réessayer.'
+        )
+        setIsRedirecting(false)
+        return
+      }
+
+      // Redirection directe dans le même onglet (jamais bloquée par l'anti-popup mobile/desktop)
+      window.location.href = json.data.checkout_url
+    } catch {
+      setFormError(
+        'Erreur réseau lors de la connexion à SasPay. Vérifiez votre connexion.'
+      )
+      setIsRedirecting(false)
+    }
   }
 
   return (
@@ -1140,6 +960,7 @@ export default function TicketingApp() {
           quantities={quantities}
           setQuantities={setQuantities}
           onStartPayment={handleStartPayment}
+          isRedirecting={isRedirecting}
           formError={formError}
         />
       )}
@@ -1155,18 +976,15 @@ export default function TicketingApp() {
         />
       )}
 
-      {showPaymentModal && (
-        <PaymentModal
-          total={totalAmount}
-          name={name}
-          phone={phone}
-          quantities={quantities}
-          onClose={() => setShowPaymentModal(false)}
-          onSuccess={(ticket) => {
+      {returnRef && (
+        <PaymentReturnModal
+          reference={returnRef}
+          onConfirmed={(ticket) => {
             setCurrentTicket(ticket)
-            setShowPaymentModal(false)
+            setReturnRef(null)
             navigate('ticket')
           }}
+          onClose={() => setReturnRef(null)}
         />
       )}
 
