@@ -1,5 +1,6 @@
 import crypto from 'crypto'
 import { NextResponse } from 'next/server'
+import { checkRateLimit } from '@/lib/rate-limit'
 import {
   SASPAY_BASE_URL,
   formatSasPayAmount,
@@ -24,6 +25,26 @@ const NETWORK_MAP: Record<PaymentProvider, string> = {
 const VALID_PROVIDERS: PaymentProvider[] = ['wave', 'orange', 'mtn', 'moov']
 
 export async function POST(request: Request) {
+  // Protection anti-spam / respect quota SasPay (8 initialisations / 5 min par IP)
+  const rl = checkRateLimit({
+    request,
+    namespace: 'saspay-init',
+    maxRequests: 8,
+    windowMs: 5 * 60 * 1000,
+  })
+  if (!rl.allowed) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: {
+          message:
+            'Trop de tentatives de paiement. Veuillez patienter quelques minutes.',
+        },
+      },
+      { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec) } }
+    )
+  }
+
   try {
     const body = await request.json()
     const {
@@ -58,7 +79,8 @@ export async function POST(request: Request) {
         {
           success: false,
           error: {
-            message: 'Informations participant ou opérateur Mobile Money invalides.',
+            message:
+              'Informations participant ou opérateur Mobile Money invalides.',
           },
         },
         { status: 400 }
@@ -73,6 +95,22 @@ export async function POST(request: Request) {
           error: { message: 'Veuillez sélectionner au moins un pass.' },
         },
         { status: 400 }
+      )
+    }
+
+    // Orange Money CI exige un code OTP généré via #144*82# option 2 avant le paiement
+    const apiKey = getSasPayApiKey()
+    if (apiKey && provider === 'orange' && (!otp || otp.trim().length < 4)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: {
+            code: 'prepayment_otp_missing',
+            message:
+              'Orange Money CI exige un code OTP : composez #144*82# puis option 2 sur votre téléphone et saisissez le code reçu.',
+          },
+        },
+        { status: 422 }
       )
     }
 
@@ -101,7 +139,6 @@ export async function POST(request: Request) {
     const firstName = nameParts[0] || 'Invite'
     const lastName = nameParts.slice(1).join(' ') || 'Highlight'
     const network = NETWORK_MAP[provider]
-    const apiKey = getSasPayApiKey()
 
     // Mode test si SASPAY_API_KEY n'est pas encore renseignée
     if (!apiKey) {

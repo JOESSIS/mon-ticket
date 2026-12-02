@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { checkRateLimit, resetRateLimit } from '@/lib/rate-limit'
 import {
   STAFF_SESSION_COOKIE,
   createSessionTokenForConfiguredCode,
@@ -13,6 +14,26 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  // Protection anti brute-force : 5 tentatives / 15 min par IP
+  const rl = checkRateLimit({
+    request,
+    namespace: 'staff-auth',
+    maxRequests: 5,
+    windowMs: 15 * 60 * 1000,
+  })
+  if (!rl.allowed) {
+    return NextResponse.json(
+      {
+        authenticated: false,
+        error: `Trop de tentatives. Réessayez dans ${Math.ceil(rl.retryAfterSec / 60)} minute(s).`,
+      },
+      {
+        status: 429,
+        headers: { 'Retry-After': String(rl.retryAfterSec) },
+      }
+    )
+  }
+
   try {
     const body = await request.json()
     const code = typeof body?.code === 'string' ? body.code : ''
@@ -43,6 +64,8 @@ export async function POST(request: Request) {
         { status: 401 }
       )
     }
+
+    resetRateLimit(request, 'staff-auth')
 
     const token = createSessionTokenForConfiguredCode()
     if (!token) {

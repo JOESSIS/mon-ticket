@@ -140,6 +140,7 @@ function PaymentModal({
   onSuccess: (ticket: TicketRecord) => void
 }) {
   const [provider, setProvider] = useState<PaymentProvider>('wave')
+  const [otp, setOtp] = useState('')
   const [step, setStep] = useState<'select' | 'awaiting'>('select')
   const [isInitiating, setIsInitiating] = useState(false)
   const [isVerifying, setIsVerifying] = useState(false)
@@ -165,6 +166,12 @@ function PaymentModal({
 
   const handleInitiateSasPay = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (provider === 'orange' && otp.trim().length < 4) {
+      setErr(
+        'Composez #144*82# puis choisissez l’option 2 sur votre téléphone Orange Money et saisissez le code OTP reçu.'
+      )
+      return
+    }
     setIsInitiating(true)
     setErr('')
     setPaymentFailed(false)
@@ -179,6 +186,7 @@ function PaymentModal({
           quantities,
           existingReference: createdTicket?.reference,
           idempotencyKey: idempotencyKeyRef.current,
+          otp: provider === 'orange' ? otp.trim() : undefined,
         }),
       })
       const json = await res.json()
@@ -340,9 +348,38 @@ function PaymentModal({
                 </strong>
                 <br />
                 Votre billet officiel avec QR code sera débloqué et
-                téléchargeable en PDF uniquement après confirmation du paiement.
+                téléchargeable en PDF uniquement après confirmation du paiement
+                (frais opérateur Mobile Money en sus).
               </p>
             </div>
+
+            {provider === 'orange' && (
+              <div style={{ marginBottom: 10 }}>
+                <label className="field-label" htmlFor="orange-otp">
+                  2. Code OTP Orange Money (obligatoire)
+                </label>
+                <p
+                  style={{
+                    margin: '0 0 6px',
+                    color: '#f6c467',
+                    fontSize: 8.5,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  Sur votre téléphone, composez <strong>#144*82#</strong> puis
+                  choisissez l&apos;option <strong>2</strong> pour obtenir votre
+                  code de paiement.
+                </p>
+                <input
+                  id="orange-otp"
+                  className="buyer-input"
+                  inputMode="numeric"
+                  placeholder="Ex. 1234"
+                  value={otp}
+                  onChange={(e) => setOtp(e.target.value)}
+                />
+              </div>
+            )}
 
             {err && <p className="form-error">{err}</p>}
 
