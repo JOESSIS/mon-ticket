@@ -34,7 +34,11 @@ export async function PATCH(request: Request) {
     const body = await request.json()
     const reference =
       typeof body?.reference === 'string'
-        ? body.reference.replace(/^mon-ticket:/i, '').replace(/^#/, '').trim().toUpperCase()
+        ? body.reference
+            .replace(/^mon-ticket:/i, '')
+            .replace(/^#/, '')
+            .trim()
+            .toUpperCase()
         : ''
     const action = body?.action as 'confirm' | 'checkin'
 
@@ -54,10 +58,27 @@ export async function PATCH(request: Request) {
     }
 
     if (action === 'checkin') {
-      if (existing.checkedIn) {
+      if (existing.status !== 'confirmed') {
         return NextResponse.json(
           {
-            error: `ATTENTION : Le billet #${existing.reference} (${existing.name}) a DÉJÀ été scanné !`,
+            error: `REFUSÉ : Le billet #${existing.reference} (${existing.name}) n'est PAS PAYÉ (statut : ${existing.status}). Confirmez d'abord le paiement avant de valider l'entrée.`,
+            unpaid: true,
+            ticket: existing,
+          },
+          { status: 422 }
+        )
+      }
+
+      if (existing.checkedIn) {
+        const scannedTime = existing.checkedInAt
+          ? new Date(existing.checkedInAt).toLocaleTimeString('fr-FR', {
+              hour: '2-digit',
+              minute: '2-digit',
+            })
+          : ''
+        return NextResponse.json(
+          {
+            error: `DÉJÀ SCANNÉ : Le billet #${existing.reference} (${existing.name}) est déjà entré${scannedTime ? ` à ${scannedTime}` : ''} !`,
             alreadyCheckedIn: true,
             ticket: existing,
           },

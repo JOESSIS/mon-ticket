@@ -153,10 +153,11 @@ test.describe('Soirée Highlight 2026 — Production E2E & Sécurité', () => {
     page,
   }) => {
     const res = await page.goto('/portail-staff-26', {
-      waitUntil: 'networkidle',
+      waitUntil: 'domcontentloaded',
     })
     expect(res?.status()).toBe(200)
     expect(res?.headers()['x-robots-tag']).toContain('noindex')
+    expect(res?.headers()['permissions-policy']).toContain('camera=(self)')
 
     const robotsMeta = await page
       .locator('meta[name="robots"]')
@@ -173,16 +174,19 @@ test.describe('Soirée Highlight 2026 — Production E2E & Sécurité', () => {
     await page.getByRole('button', { name: 'Valider' }).click()
     await expect(page.getByText('Code d’accès incorrect.')).toBeVisible()
 
-    // Bon code déverrouille le tableau de bord Supabase
+    // Bon code déverrouille le tableau de bord Supabase + Scanner caméra
     await codeInput.fill(ADMIN_CODE)
     await page.getByRole('button', { name: 'Valider' }).click()
     await expect(
       page.getByText("Tableau de bord & Contrôle d'accès")
     ).toBeVisible()
     await expect(page.getByText('Supabase Sécurisé')).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: /Scanner avec la caméra/i })
+    ).toBeVisible()
 
     // Persistance de session après rechargement de page (cookie HttpOnly)
-    await page.reload({ waitUntil: 'networkidle' })
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(
       page.getByText("Tableau de bord & Contrôle d'accès")
     ).toBeVisible()

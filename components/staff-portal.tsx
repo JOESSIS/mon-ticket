@@ -5,6 +5,8 @@ import {
   ArrowDownToLine,
   ArrowLeft,
   CalendarDays,
+  Camera,
+  CameraOff,
   CheckCircle2,
   Clock3,
   Lock,
@@ -16,6 +18,7 @@ import {
   Shirt,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
+import QrCameraScanner from '@/components/qr-camera-scanner'
 import type { PassType, TicketRecord } from '@/lib/tickets'
 
 const prices: Record<PassType, number> = { standard: 3000, vip: 5000 }
@@ -200,6 +203,7 @@ export default function StaffPortal({
   )
   const [filterText, setFilterText] = useState('')
   const [scanInput, setScanInput] = useState('')
+  const [cameraOpen, setCameraOpen] = useState(false)
   const [scanResult, setScanResult] = useState<{
     type: 'ok' | 'warn' | 'err'
     message: string
@@ -329,28 +333,57 @@ export default function StaffPortal({
     }
   }
 
-  const handleQuickScan = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const raw = scanInput.trim()
-    if (!raw) return
-    const result = await updateTicketViaApi(raw, 'checkin')
+  const playBeep = (kind: 'ok' | 'err') => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext
+      if (!AudioCtx) return
+      const ctx = new AudioCtx()
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = kind === 'ok' ? 'sine' : 'sawtooth'
+      osc.frequency.value = kind === 'ok' ? 880 : 240
+      gain.gain.value = 0.08
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start()
+      osc.stop(ctx.currentTime + (kind === 'ok' ? 0.14 : 0.28))
+    } catch {
+      // Audio non critique
+    }
+  }
+
+  const processScanCode = async (raw: string) => {
+    const cleaned = raw.trim()
+    if (!cleaned) return
+    const result = await updateTicketViaApi(cleaned, 'checkin')
     if (result.ok && result.ticket) {
+      playBeep('ok')
       setScanResult({
         type: 'ok',
-        message: `Entrée validée pour ${result.ticket.name} (#${result.ticket.reference}) — ${formatPassSummary(result.ticket.quantities)}.`,
+        message: `VALIDE — Entrée autorisée pour ${result.ticket.name} (#${result.ticket.reference}) — ${formatPassSummary(result.ticket.quantities)}.`,
       })
       setScanInput('')
     } else if (result.alreadyCheckedIn) {
+      playBeep('err')
       setScanResult({
         type: 'warn',
         message: result.error || 'Ce billet a DÉJÀ été scanné !',
       })
     } else {
+      playBeep('err')
       setScanResult({
         type: 'err',
-        message: result.error || 'Billet introuvable.',
+        message: result.error || 'Billet introuvable ou non payé.',
       })
     }
+  }
+
+  const handleQuickScan = async (e: React.FormEvent) => {
+    e.preventDefault()
+    await processScanCode(scanInput)
   }
 
   if (!unlocked) {
@@ -488,6 +521,46 @@ export default function StaffPortal({
         </div>
 
         <div className="buyer-card" style={{ marginBottom: 20 }}>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              marginBottom: 12,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 7,
+                fontSize: 11,
+                fontWeight: 650,
+              }}
+            >
+              <QrCode size={16} /> Contrôle d&apos;entrée — Scanner QR ou
+              référence
+            </div>
+            <button
+              type="button"
+              className="button-primary"
+              style={{ minHeight: 36, padding: '0 14px', gap: 7 }}
+              onClick={() => setCameraOpen((prev) => !prev)}
+            >
+              {cameraOpen ? (
+                <>
+                  <CameraOff size={15} /> Fermer la caméra
+                </>
+              ) : (
+                <>
+                  <Camera size={15} /> Scanner avec la caméra
+                </>
+              )}
+            </button>
+          </div>
+
           <form
             onSubmit={handleQuickScan}
             style={{
@@ -497,41 +570,38 @@ export default function StaffPortal({
               alignItems: 'center',
             }}
           >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 7,
-                fontSize: 10,
-                fontWeight: 650,
-              }}
-            >
-              <QrCode size={16} /> Scanner / Vérifier une référence à
-              l&apos;entrée :
-            </div>
             <input
               className="buyer-input"
-              style={{ flex: '1 1 240px' }}
-              placeholder="Scannez le QR code ou tapez ex. SH26-0842"
+              style={{ flex: '1 1 220px' }}
+              placeholder="Ou saisissez manuellement ex. SH26-0842"
               value={scanInput}
               onChange={(e) => setScanInput(e.target.value)}
             />
             <button
               type="submit"
-              className="button-primary"
-              style={{ minHeight: 34, padding: '0 14px' }}
+              className="btn-xs is-checkin"
+              style={{ minHeight: 34, padding: '0 14px', fontSize: 9.5 }}
             >
-              Valider l&apos;entrée (Check-in)
+              Vérifier &amp; Valider l&apos;entrée
             </button>
           </form>
+
+          {cameraOpen && (
+            <QrCameraScanner
+              onDetected={processScanCode}
+              onClose={() => setCameraOpen(false)}
+            />
+          )}
+
           {scanResult && (
             <p
               style={{
-                marginTop: 10,
+                marginTop: 12,
                 marginBottom: 0,
-                padding: '8px 10px',
+                padding: '10px 12px',
                 borderRadius: 5,
-                fontSize: 9,
+                fontSize: 10,
+                fontWeight: 600,
                 background:
                   scanResult.type === 'ok'
                     ? '#0f2e1d'
